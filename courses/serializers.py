@@ -73,7 +73,12 @@ class CourseDetailSerializer(serializers.ModelSerializer):
     
     def get_lessons(self, obj):
         lessons = obj.lessons.filter(is_published=True).order_by('order')
-        return LessonListSerializer(lessons, many=True).data
+        data = LessonListSerializer(lessons, many=True).data
+        if obj.price > 0:
+            # Anyone can read this overview; the videos come with the lessons once enrolled.
+            for lesson in data:
+                lesson['video_id'] = None
+        return data
 
 
 class CourseCreateUpdateSerializer(serializers.ModelSerializer):
