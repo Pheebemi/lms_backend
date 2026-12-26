@@ -9,7 +9,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from django.contrib.auth import login
 from django.utils import timezone
 from django.conf import settings
-from .models import User, StudentProfile, TutorProfile, AdminProfile, EmailVerificationOTP, PasswordResetOTP
+from .models import User, StudentProfile, TutorProfile, EmailVerificationOTP, PasswordResetOTP
 from .utils import send_otp_email, send_password_reset_email
 from .serializers import (
     UserRegistrationSerializer, UserLoginSerializer, UserSerializer,
@@ -43,12 +43,6 @@ class RegisterView(generics.CreateAPIView):
             TutorProfile.objects.create(
                 user=user,
                 employee_id=f"TUT{user.id:06d}",
-                hire_date=user.created_at.date()
-            )
-        elif user.role == 'admin':
-            AdminProfile.objects.create(
-                user=user,
-                employee_id=f"ADM{user.id:06d}",
                 hire_date=user.created_at.date()
             )
         
