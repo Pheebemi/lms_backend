@@ -10,10 +10,11 @@ from django.core.files.base import ContentFile
 from django.core.management import call_command
 from django.test import override_settings
 from django.utils import timezone
+import requests
 from rest_framework.test import APIClient, APITestCase
 
 from authentication.models import User
-from .models import Certificate, Course, Enrollment, Payment
+from .models import Certificate, Course, Enrollment, Lesson, Payment
 
 
 def stored_files(root):
@@ -182,9 +183,11 @@ class StudentCountTests(APITestCase):
             student=self.ada, course=self.paid, amount=15000, status='pending', flutterwave_reference='REF-1',
         )
         reply = mock.Mock(status_code=200)
-        reply.json.return_value = {'status': 'success', 'data': {'status': 'successful', 'amount': 15000}}
+        reply.json.return_value = {'status': 'success', 'data': {
+            'id': 123, 'status': 'successful', 'amount': 15000, 'currency': 'NGN', 'tx_ref': 'REF-1',
+        }}
         self.client.force_authenticate(self.ada)
-        with mock.patch('courses.payment_views.requests.get', return_value=reply):
+        with mock.patch('courses.payment_views.requests.request', return_value=reply):
             response = self.client.post('/api/courses/payments/verify/', {
                 'tx_ref': 'REF-1', 'transaction_id': '123', 'status': 'successful', 'amount': 0, 'currency': 'NGN',
             }, format='json')
@@ -211,3 +214,248 @@ class StudentCountTests(APITestCase):
         import_module('courses.migrations.0009_recount_course_students').recount_students(apps, None)
         self.assertEqual(self.count(self.free), 2)
         self.assertEqual(self.count(self.paid), 0)
+
+
+class FakeFlutterwave:
+    """Stands in for requests.request, holding the charges Flutterwave would know about."""
+
+    def __init__(self):
+        self.charges = {}
+        self.checkouts = []
+        self.down = False
+
+    def charge(self, tx_ref, amount=15000, currency='NGN', status='successful'):
+        charge_id = 1000 + len(self.charges)
+        self.charges[charge_id] = {
+            'id': charge_id, 'tx_ref': tx_ref, 'amount': amount, 'currency': currency,
+            'status': status, 'payment_type': 'card',
+        }
+        return str(charge_id)
+
+    def __call__(self, method, url, headers=None, timeout=None, params=None, json=None, **kwargs):
+        assert not kwargs, f'unexpected request options: {kwargs}'  # e.g. verify=False
+        assert timeout
+        if self.down:
+            raise requests.exceptions.ConnectionError('down')
+        path = url.split('/v3/')[1]
+        if path == 'payments':
+            self.checkouts.append(json)
+            return self.reply(200, {'status': 'success', 'data': {'link': f"https://checkout.test/{json['tx_ref']}"}})
+        if path == 'transactions/verify_by_reference':
+            found = [c for c in self.charges.values() if c['tx_ref'] == params['tx_ref']]
+        else:
+            found = [c for c in self.charges.values() if path == f"transactions/{c['id']}/verify"]
+        if not found:
+            return self.reply(400, {'status': 'error', 'message': 'No transaction was found for this id', 'data': None})
+        return self.reply(200, {'status': 'success', 'data': found[-1]})
+
+    @staticmethod
+    def reply(code, body):
+        response = mock.Mock(status_code=code)
+        response.json.return_value = body
+        return response
+
+
+class PaymentTests(APITestCase):
+    """A paid course opens only for someone who paid its full price for it."""
+
+    @classmethod
+    def setUpTestData(cls):
+        def person(name, role):
+            return User.objects.create(
+                username=name, email=f'{name}@example.com', first_name=name, last_name='X',
+                role=role, is_verified=True,
+            )
+        cls.tutor, cls.other_tutor = person('tutor', 'tutor'), person('other', 'tutor')
+        cls.ada, cls.musa = person('ada', 'student'), person('musa', 'student')
+        cls.admin = person('boss', 'admin')
+
+        def course(title, price, **extra):
+            return Course.objects.create(**{
+                'title': title, 'description': title, 'instructor': cls.tutor, 'price': price,
+                'status': 'published', **extra,
+            })
+        cls.free, cls.paid = course('Free', 0), course('Paid', 15000)
+        cls.dear, cls.draft = course('Dear', 90000), course('Draft', 5000, status='draft')
+        for c in (cls.free, cls.paid):
+            Lesson.objects.create(
+                course=c, title='One', order=1, lesson_type='video', is_published=True,
+                video_url='https://www.youtube.com/watch?v=abcdefghijk',
+            )
+
+    def setUp(self):
+        self.gateway = FakeFlutterwave()
+        for target in (
+            mock.patch('courses.payment_views.requests.request', self.gateway),
+            mock.patch('courses.payment_views.time.sleep'),
+        ):
+            target.start()
+            self.addCleanup(target.stop)
+        self.client.force_authenticate(self.ada)
+
+    def enrolled(self, student, course):
+        return Enrollment.objects.filter(student=student, course=course).exists()
+
+    def buy(self, course, **extra):
+        return self.client.post('/api/courses/payments/initiate/', {'course_id': str(course.id), **extra}, format='json')
+
+    def verify(self, tx_ref, transaction_id):
+        # The extra fields are what the website sends; none of them may be believed.
+        return self.client.post('/api/courses/payments/verify/', {
+            'tx_ref': tx_ref, 'transaction_id': transaction_id, 'status': 'successful', 'amount': 0, 'currency': 'NGN',
+        }, format='json')
+
+    # --- honest students ---
+
+    def test_paying_the_price_opens_the_course(self):
+        started = self.buy(self.paid, amount=15000, currency='NGN')
+        self.assertEqual(started.status_code, 200, started.content)
+        ref = started.json()['flutterwave_reference']
+        self.assertEqual(started.json()['payment_url'], f'https://checkout.test/{ref}')
+        done = self.verify(ref, self.gateway.charge(ref))
+        self.assertEqual(done.status_code, 200, done.content)
+        self.assertTrue(self.enrolled(self.ada, self.paid))
+        payment = Payment.objects.get()
+        self.assertEqual((payment.status, payment.payment_method), ('completed', 'card'))
+
+    def test_reloading_the_return_page_is_harmless(self):
+        ref = self.buy(self.paid).json()['flutterwave_reference']
+        charge = self.gateway.charge(ref)
+        self.verify(ref, charge)
+        self.gateway.down = True
+        again = self.verify(ref, charge)
+        self.assertEqual(again.status_code, 200)
+        self.assertEqual(Payment.objects.get().status, 'completed')
+        self.assertEqual(Enrollment.objects.count(), 1)
+
+    def test_an_abandoned_checkout_can_be_started_again(self):
+        first = self.buy(self.paid).json()
+        second = self.buy(self.paid)
+        self.assertEqual(second.status_code, 200)
+        self.assertTrue(second.json()['payment_url'].startswith('https://checkout.test/'))
+        self.assertNotEqual(second.json()['flutterwave_reference'], first['flutterwave_reference'])
+
+    def test_someone_who_paid_but_never_came_back_is_not_charged_twice(self):
+        self.gateway.charge(self.buy(self.paid).json()['flutterwave_reference'])
+        again = self.buy(self.paid).json()
+        self.assertTrue(again['already_paid'])
+        self.assertTrue(again['payment_url'].endswith(f'/student/courses/{self.paid.id}'))
+        self.assertEqual(len(self.gateway.checkouts), 1)
+        self.assertTrue(self.enrolled(self.ada, self.paid))
+
+    def test_a_slow_bank_transfer_is_not_written_off(self):
+        ref = self.buy(self.paid).json()['flutterwave_reference']
+        charge = self.gateway.charge(ref, status='pending')
+        waiting = self.verify(ref, charge)
+        self.assertEqual((waiting.status_code, waiting.json()['pending']), (409, True))
+        self.assertEqual(Payment.objects.get().status, 'pending')
+        self.gateway.charges[int(charge)]['status'] = 'successful'
+        self.assertEqual(self.verify(ref, charge).status_code, 200)
+        self.assertTrue(self.enrolled(self.ada, self.paid))
+
+    def test_a_declined_card_can_be_followed_by_a_good_one(self):
+        ref = self.buy(self.paid).json()['flutterwave_reference']
+        self.assertEqual(self.verify(ref, self.gateway.charge(ref, status='failed')).status_code, 400)
+        self.assertFalse(self.enrolled(self.ada, self.paid))
+        self.assertEqual(self.verify(ref, self.gateway.charge(ref)).status_code, 200)
+
+    def test_flutterwave_being_down_loses_nothing(self):
+        ref = self.buy(self.paid).json()['flutterwave_reference']
+        charge = self.gateway.charge(ref)
+        self.gateway.down = True
+        self.assertEqual(self.verify(ref, charge).status_code, 502)
+        self.assertEqual(Payment.objects.get().status, 'pending')
+        self.assertEqual(self.buy(self.paid).status_code, 502)
+        self.gateway.down = False
+        self.assertEqual(self.verify(ref, charge).status_code, 200)
+
+    # --- everyone else ---
+
+    def test_a_paid_course_cannot_be_enrolled_in_for_free(self):
+        response = self.client.post('/api/courses/enroll/', {'course_id': str(self.paid.id)}, format='json')
+        self.assertEqual(response.status_code, 402)
+        self.assertFalse(self.enrolled(self.ada, self.paid))
+        response = self.client.post('/api/courses/enroll/', {'course_id': str(self.free.id)}, format='json')
+        self.assertEqual(response.status_code, 201)
+
+    def test_the_browser_does_not_set_the_price(self):
+        self.buy(self.paid, amount=1, currency='UGX')
+        sent = self.gateway.checkouts[0]
+        self.assertEqual((sent['amount'], sent['currency']), (15000, 'NGN'))
+
+    def test_paying_too_little_or_in_another_currency_opens_nothing(self):
+        for charge in ({'amount': 1}, {'amount': 14999.99}, {'currency': 'UGX'}, {'amount': None}):
+            ref = self.buy(self.paid).json()['flutterwave_reference']
+            self.assertEqual(self.verify(ref, self.gateway.charge(ref, **charge)).status_code, 400, charge)
+        self.assertFalse(self.enrolled(self.ada, self.paid))
+
+    def test_one_receipt_does_not_open_a_second_course(self):
+        ref = self.buy(self.paid).json()['flutterwave_reference']
+        receipt = self.gateway.charge(ref, amount=100000)
+        self.verify(ref, receipt)
+        other = self.buy(self.dear).json()['flutterwave_reference']
+        self.assertEqual(self.verify(other, receipt).status_code, 400)
+        self.assertFalse(self.enrolled(self.ada, self.dear))
+
+    def test_someone_elses_payment_cannot_be_claimed(self):
+        ref = self.buy(self.paid).json()['flutterwave_reference']
+        receipt = self.gateway.charge(ref)
+        self.client.force_authenticate(self.musa)
+        self.assertEqual(self.verify(ref, receipt).status_code, 404)
+        self.assertFalse(self.enrolled(self.musa, self.paid))
+
+    def test_a_removed_student_cannot_reuse_an_old_payment(self):
+        ref = self.buy(self.paid).json()['flutterwave_reference']
+        receipt = self.gateway.charge(ref)
+        self.verify(ref, receipt)
+        Enrollment.objects.all().delete()
+        self.assertEqual(self.verify(ref, receipt).status_code, 409)
+        Payment.objects.update(status='refunded')
+        self.assertEqual(self.verify(ref, receipt).status_code, 409)
+        self.assertFalse(self.enrolled(self.ada, self.paid))
+
+    def test_odd_requests_are_refused(self):
+        ref = self.buy(self.paid).json()['flutterwave_reference']
+        self.assertEqual(self.verify(ref, '1000/../../x').status_code, 400)
+        self.assertEqual(self.verify(ref, '999999').status_code, 400)
+        self.assertEqual(self.buy(self.draft).status_code, 400)
+        self.assertEqual(self.buy(self.free).status_code, 400)
+
+    def test_the_practice_checkout_is_gone(self):
+        for step in ('initiate', 'verify'):
+            self.assertEqual(self.client.post(f'/api/courses/mock-payments/{step}/', {}, format='json').status_code, 404)
+
+    def test_paid_videos_are_not_in_the_public_overview(self):
+        self.client.force_authenticate(None)
+        def video(course):
+            return self.client.get(f'/api/courses/courses/{course.id}/').json()['lessons'][0]['video_id']
+        self.assertIsNone(video(self.paid))
+        self.assertEqual(video(self.free), 'abcdefghijk')
+
+    def test_who_can_open_a_paid_lesson(self):
+        lesson = self.paid.lessons.get()
+        urls = (f'/api/courses/lessons/{lesson.id}/', f'/api/courses/courses/{self.paid.id}/lessons/')
+        def codes(user):
+            self.client.force_authenticate(user)
+            return [self.client.get(u).status_code for u in urls]
+        self.assertEqual(codes(self.ada), [403, 403])
+        self.assertEqual(codes(self.other_tutor), [403, 403])
+        self.assertEqual(codes(self.tutor), [200, 200])
+        self.assertEqual(codes(self.admin), [200, 200])
+        Enrollment.objects.create(student=self.ada, course=self.paid)
+        self.assertEqual(codes(self.ada), [200, 200])
+
+    def test_migration_holds_open_payments_to_the_course_price(self):
+        def payment(ref, **extra):
+            return Payment.objects.create(**{
+                'student': self.ada, 'course': self.paid, 'amount': 1, 'status': 'pending',
+                'flutterwave_reference': ref, **extra,
+            })
+        cheap, foreign = payment('A'), payment('B', amount=20000, currency='UGX')
+        settled, fine = payment('C', status='completed'), payment('D', amount=20000)
+        import_module('courses.migrations.0010_price_open_payments').use_course_price(apps, None)
+        for p in (cheap, foreign, settled, fine):
+            p.refresh_from_db()
+        self.assertEqual([(int(p.amount), p.currency) for p in (cheap, foreign, settled, fine)],
+                         [(15000, 'NGN'), (15000, 'NGN'), (1, 'NGN'), (20000, 'NGN')])
+        self.assertEqual(self.verify('A', self.gateway.charge('A', amount=1)).status_code, 400)

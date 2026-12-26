@@ -126,6 +126,15 @@ class CourseDeleteAPIView(generics.DestroyAPIView):
         return Course.objects.filter(instructor=self.request.user)
 
 
+def can_open_lessons(user, course):
+    """Lessons are for enrolled students, the course's own tutor, and admins."""
+    return (
+        user.is_admin()
+        or course.instructor_id == user.id
+        or Enrollment.objects.filter(student=user, course=course).exists()
+    )
+
+
 # Lesson Views
 class LessonListAPIView(generics.ListAPIView):
     """List lessons for a specific course — requires enrollment"""
@@ -134,10 +143,8 @@ class LessonListAPIView(generics.ListAPIView):
 
     def get_queryset(self):
         course_id = self.kwargs['course_id']
-        user = self.request.user
-        if not (user.is_tutor() or user.is_admin()):
-            if not Enrollment.objects.filter(student=user, course_id=course_id).exists():
-                raise PermissionDenied('You must be enrolled in this course to view lessons.')
+        if not can_open_lessons(self.request.user, get_object_or_404(Course, id=course_id)):
+            raise PermissionDenied('You must be enrolled in this course to view lessons.')
         return Lesson.objects.filter(
             course_id=course_id,
             is_published=True
@@ -154,10 +161,8 @@ class LessonDetailAPIView(generics.RetrieveAPIView):
 
     def get_object(self):
         obj = super().get_object()
-        user = self.request.user
-        if not (user.is_tutor() or user.is_admin()):
-            if not Enrollment.objects.filter(student=user, course=obj.course).exists():
-                raise PermissionDenied('You must be enrolled in this course to view this lesson.')
+        if not can_open_lessons(self.request.user, obj.course):
+            raise PermissionDenied('You must be enrolled in this course to view this lesson.')
         return obj
 
 
@@ -202,10 +207,8 @@ class QuizDetailAPIView(generics.RetrieveAPIView):
 
     def get_object(self):
         obj = super().get_object()
-        user = self.request.user
-        if not (user.is_tutor() or user.is_admin()):
-            if not Enrollment.objects.filter(student=user, course=obj.lesson.course).exists():
-                raise PermissionDenied('You must be enrolled in this course to view this quiz.')
+        if not can_open_lessons(self.request.user, obj.lesson.course):
+            raise PermissionDenied('You must be enrolled in this course to view this quiz.')
         return obj
 
 
@@ -251,6 +254,12 @@ def enroll_in_course(request):
     if serializer.is_valid():
         course_id = serializer.validated_data['course_id']
         course = get_object_or_404(Course, id=course_id, status='published')
+        
+        if course.price > 0 and not Enrollment.objects.filter(student=request.user, course=course).exists():
+            return Response(
+                {'error': 'This course has to be paid for before you can enroll'},
+                status=status.HTTP_402_PAYMENT_REQUIRED
+            )
         
         # Check if already enrolled
         enrollment, created = Enrollment.objects.get_or_create(

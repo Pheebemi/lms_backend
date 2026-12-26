@@ -2,7 +2,6 @@ from django.urls import path, re_path
 from . import views
 from . import certificate_views
 from . import payment_views
-from . import mock_payment_views
 
 app_name = 'courses'
 
@@ -72,10 +71,6 @@ urlpatterns = [
     path('payments/verify/', payment_views.verify_payment, name='verify-payment'),
     path('payments/history/', payment_views.payment_history, name='payment-history'),
     path('payments/<uuid:payment_id>/status/', payment_views.payment_status, name='payment-status'),
-    
-    # Mock Payments (for local development)
-    path('mock-payments/initiate/', mock_payment_views.mock_initiate_payment, name='mock-initiate-payment'),
-    path('mock-payments/verify/', mock_payment_views.mock_verify_payment, name='mock-verify-payment'),
 ]
 
 

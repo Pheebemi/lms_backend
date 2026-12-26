@@ -26,36 +26,25 @@ class PaymentSerializer(serializers.ModelSerializer):
 
 
 class CreatePaymentSerializer(serializers.Serializer):
-    """Serializer for creating payment requests"""
+    """
+    Which course to buy. The price comes from the course itself, so any amount
+    or currency the browser sends is ignored.
+    """
     course_id = serializers.UUIDField()
-    amount = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=0)
-    currency = serializers.CharField(default='NGN', max_length=3)
-    
+
     def validate_course_id(self, value):
-        try:
-            course = Course.objects.get(id=value)
-            if course.is_free:
-                raise serializers.ValidationError("This course is free and does not require payment.")
-            return value
-        except Course.DoesNotExist:
+        course = Course.objects.filter(id=value, status='published').first()
+        if course is None:
             raise serializers.ValidationError("Course not found.")
-    
-    def validate_amount(self, value):
-        if value <= 0:
-            raise serializers.ValidationError("Amount must be greater than 0.")
+        if course.price <= 0:
+            raise serializers.ValidationError("This course is free and does not require payment.")
         return value
 
 
 class FlutterwavePaymentSerializer(serializers.Serializer):
-    """Serializer for Flutterwave payment verification"""
+    """
+    What Flutterwave adds to the return address. Only used to look the payment
+    up: whether it was paid, and how much, is asked of Flutterwave directly.
+    """
     tx_ref = serializers.CharField()
-    transaction_id = serializers.CharField()
-    status = serializers.CharField()
-    amount = serializers.DecimalField(max_digits=10, decimal_places=2)
-    currency = serializers.CharField()
-    payment_type = serializers.CharField(required=False)
-    created_at = serializers.DateTimeField(required=False)
-
-
-
-
+    transaction_id = serializers.RegexField(r'^[0-9]+$')
