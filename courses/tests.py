@@ -1,9 +1,11 @@
 import os
 import tempfile
+from importlib import import_module
 from io import StringIO
 from unittest import mock
 from urllib.parse import urlparse
 
+from django.apps import apps
 from django.core.files.base import ContentFile
 from django.core.management import call_command
 from django.test import override_settings
@@ -11,7 +13,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient, APITestCase
 
 from authentication.models import User
-from .models import Certificate, Course, Enrollment
+from .models import Certificate, Course, Enrollment, Payment
 
 
 def stored_files(root):
@@ -110,3 +112,102 @@ class CertificateOnDemandTests(APITestCase):
 
         url = self.client.get('/api/courses/student/certificates/').json()[0]['image_file_url']
         self.assertEqual(APIClient().get(urlparse(url).path).status_code, 200)
+
+
+class StudentCountTests(APITestCase):
+    """Every enrolment counts towards a course's students; only real payments count as earnings."""
+
+    @classmethod
+    def setUpTestData(cls):
+        def person(name, role):
+            return User.objects.create(
+                username=name, email=f'{name}@example.com', first_name=name, last_name='X',
+                role=role, is_verified=True,
+            )
+        cls.tutor = person('tutor', 'tutor')
+        cls.other_tutor = person('other', 'tutor')
+        cls.ada, cls.musa = person('ada', 'student'), person('musa', 'student')
+
+        def course(title, price=0, instructor=cls.tutor):
+            return Course.objects.create(
+                title=title, description=title, instructor=instructor, price=price, status='published',
+            )
+        cls.free = course('Free course')
+        cls.paid = course('Paid course', price=15000)
+        cls.elsewhere = course('Someone else', instructor=cls.other_tutor)
+
+    def enroll(self, student, course):
+        self.client.force_authenticate(student)
+        return self.client.post('/api/courses/enroll/', {'course_id': str(course.id)}, format='json')
+
+    def stats(self):
+        self.client.force_authenticate(self.tutor)
+        return self.client.get('/api/courses/tutor/dashboard/').json()
+
+    def count(self, course):
+        return Course.objects.get(pk=course.pk).total_students
+
+    def test_free_enrolments_are_counted(self):
+        self.assertEqual(self.enroll(self.ada, self.free).status_code, 201)
+        self.enroll(self.musa, self.free)
+        self.enroll(self.musa, self.free)  # already enrolled: must not count twice
+        self.assertEqual(self.count(self.free), 2)
+        self.assertEqual(self.stats()['total_students'], 2)
+
+        self.client.force_authenticate(None)
+        listed = self.client.get(f'/api/courses/courses/{self.free.id}/').json()
+        self.assertEqual(listed['total_students'], 2)
+
+    def test_a_student_on_two_courses_is_one_student(self):
+        self.enroll(self.ada, self.free)
+        Enrollment.objects.create(student=self.ada, course=self.paid)
+        self.enroll(self.musa, self.elsewhere)
+        self.assertEqual(self.stats()['total_students'], 1)
+
+    def test_count_drops_when_enrolments_or_accounts_are_removed(self):
+        self.enroll(self.ada, self.free)
+        self.enroll(self.musa, self.free)
+        Enrollment.objects.filter(student=self.ada).delete()  # how the admin deletes in bulk
+        self.assertEqual(self.count(self.free), 1)
+        self.musa.delete()
+        self.assertEqual(self.count(self.free), 0)
+
+    def test_enrolling_does_not_touch_the_courses_updated_time(self):
+        before = Course.objects.get(pk=self.free.pk).updated_at
+        self.enroll(self.ada, self.free)
+        self.assertEqual(Course.objects.get(pk=self.free.pk).updated_at, before)
+
+    def test_paying_for_a_course_counts_the_student_once(self):
+        payment = Payment.objects.create(
+            student=self.ada, course=self.paid, amount=15000, status='pending', flutterwave_reference='REF-1',
+        )
+        reply = mock.Mock(status_code=200)
+        reply.json.return_value = {'status': 'success', 'data': {'status': 'successful', 'amount': 15000}}
+        self.client.force_authenticate(self.ada)
+        with mock.patch('courses.payment_views.requests.get', return_value=reply):
+            response = self.client.post('/api/courses/payments/verify/', {
+                'tx_ref': 'REF-1', 'transaction_id': '123', 'status': 'successful', 'amount': 0, 'currency': 'NGN',
+            }, format='json')
+        self.assertEqual(response.status_code, 200, response.content)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, 'completed')
+        self.assertEqual(self.count(self.paid), 1)
+        self.assertEqual(float(self.stats()['total_earnings']), 15000)
+
+    def test_earnings_are_only_what_was_really_paid(self):
+        Enrollment.objects.create(student=self.ada, course=self.paid)  # on a paid course, but never paid
+        self.assertEqual(float(self.stats()['total_earnings']), 0)
+        Payment.objects.create(student=self.ada, course=self.paid, amount=12000, status='completed', flutterwave_reference='A')
+        Payment.objects.create(student=self.musa, course=self.paid, amount=15000, status='pending', flutterwave_reference='B')
+        Payment.objects.create(student=self.musa, course=self.paid, amount=15000, status='refunded', flutterwave_reference='C')
+        Payment.objects.create(student=self.musa, course=self.paid, amount=99999, status='completed', payment_method='mock_card', flutterwave_reference='MOCK-D')
+        self.assertEqual(float(self.stats()['total_earnings']), 12000)
+
+    def test_migration_repairs_existing_totals(self):
+        Enrollment.objects.create(student=self.ada, course=self.free)
+        Enrollment.objects.create(student=self.musa, course=self.free)
+        Course.objects.filter(pk=self.free.pk).update(total_students=0)
+        Course.objects.filter(pk=self.paid.pk).update(total_students=7)
+        import_module('courses.migrations.0009_recount_course_students').recount_students(apps, None)
+        self.assertEqual(self.count(self.free), 2)
+        self.assertEqual(self.count(self.paid), 0)

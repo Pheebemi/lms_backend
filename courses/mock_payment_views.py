@@ -106,11 +106,6 @@ def mock_verify_payment(request):
         # Enroll user in the course
         enrollment, created = Enrollment.objects.get_or_create(student=request.user, course=payment.course)
         
-        # Update course student count if new enrollment
-        if created:
-            payment.course.total_students += 1
-            payment.course.save(update_fields=['total_students'])
-        
         return Response({
             'message': 'Mock payment verified and course enrolled successfully!'
         }, status=status.HTTP_200_OK)
