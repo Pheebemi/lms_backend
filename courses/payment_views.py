@@ -252,11 +252,6 @@ def verify_payment(request):
                     course=payment.course
                 )
                 
-                if created:
-                    # Update course student count
-                    payment.course.total_students += 1
-                    payment.course.save(update_fields=['total_students'])
-                
                 return Response({
                     'message': 'Payment verified successfully',
                     'enrollment_created': created,

@@ -6,15 +6,5 @@ class CoursesConfig(AppConfig):
     name = 'courses'
     verbose_name = 'Courses Management'
 
-
-
-
-
-
-
-
-
-
-
-
-
+    def ready(self):
+        from . import signals  # noqa: F401

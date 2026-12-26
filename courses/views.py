@@ -4,13 +4,13 @@ from rest_framework.response import Response
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.exceptions import PermissionDenied
 from django.shortcuts import get_object_or_404
-from django.db.models import Q, Avg, Count
+from django.db.models import Q, Avg, Count, Sum
 from django.utils import timezone
 from django.contrib.auth import get_user_model
 
 from .models import (
     Category, Course, Lesson, Quiz, QuizQuestion,
-    Enrollment, LessonProgress, QuizAttempt, QuizAnswer, CourseReview, Certificate
+    Enrollment, LessonProgress, QuizAttempt, QuizAnswer, CourseReview, Certificate, Payment
 )
 from .serializers import (
     CategorySerializer, CourseListSerializer, CourseDetailSerializer, CourseCreateUpdateSerializer,
@@ -823,8 +823,15 @@ def get_tutor_dashboard_stats(request):
     
     # Calculate total statistics
     total_courses = courses.count()
-    total_students = sum(course.total_students for course in courses)
-    total_earnings = sum(course.price * course.total_students for course in courses if not course.is_free)
+    # People, not enrolments: someone taking two of this tutor's courses is one student.
+    total_students = Enrollment.objects.filter(
+        course__instructor=request.user
+    ).values('student').distinct().count()
+    # What was actually paid. Price times students would count people who never paid,
+    # and the mock checkout used in development is not money.
+    total_earnings = Payment.objects.filter(
+        course__instructor=request.user, status='completed'
+    ).exclude(payment_method='mock_card').aggregate(total=Sum('amount'))['total'] or 0
     
     # Calculate average rating across all courses
     all_ratings = []
